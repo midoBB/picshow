@@ -70,9 +70,11 @@ impl AppCache {
         self.files_generation.load(Ordering::SeqCst)
     }
 
-    pub fn invalidate_files_cache(&self) {
-        self.files_generation.fetch_add(1, Ordering::SeqCst);
+    /// Returns the generation the change produced.
+    pub fn invalidate_files_cache(&self) -> u64 {
+        let generation = self.files_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.delete(FILES_CACHE_PREFIX);
+        generation
     }
 
     pub fn invalidate_img_vid_thumb_cache(&self, media_file_id: &Uuid, media_type: &MediaType) {

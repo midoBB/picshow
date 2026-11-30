@@ -6,6 +6,7 @@
 //! read that sees a newer generation rebuilds the snapshot with a single query.
 
 use std::{
+    collections::{HashMap, HashSet},
     fmt,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -13,7 +14,9 @@ use std::{
 
 use tokio::sync::{Mutex, RwLock};
 
-use super::{FilledMediaFile, MediaType};
+use uuid::Uuid;
+
+use super::{FilledMediaFile, Media, MediaType};
 use crate::server::{FileQueryType, FilledFileQuery};
 
 pub(crate) struct Entry {
@@ -25,7 +28,9 @@ pub(crate) struct Entry {
 /// Immutable view of every media file, sorted by `created_at` ascending.
 pub(crate) struct Snapshot {
     pub generation: u64,
-    entries: Vec<Entry>,
+    /// Shared so a patched copy of the snapshot only clones pointers, not files.
+    entries: Vec<Arc<Entry>>,
+    by_id: HashMap<Uuid, u32>,
     images: Vec<u32>,
     videos: Vec<u32>,
     favorites: Vec<u32>,
@@ -34,11 +39,17 @@ pub(crate) struct Snapshot {
 impl Snapshot {
     /// `entries` must already be sorted by (created_at, rowid) ascending.
     pub fn from_sorted(generation: u64, entries: Vec<Entry>) -> Self {
+        Self::from_shared(generation, entries.into_iter().map(Arc::new).collect())
+    }
+
+    fn from_shared(generation: u64, entries: Vec<Arc<Entry>>) -> Self {
+        let mut by_id = HashMap::with_capacity(entries.len());
         let mut images = Vec::new();
         let mut videos = Vec::new();
         let mut favorites = Vec::new();
         for (pos, entry) in entries.iter().enumerate() {
             let pos = pos as u32;
+            by_id.insert(entry.file.id, pos);
             match entry.file.media_type {
                 MediaType::Image => images.push(pos),
                 MediaType::Video => videos.push(pos),
@@ -50,10 +61,45 @@ impl Snapshot {
         Self {
             generation,
             entries,
+            by_id,
             images,
             videos,
             favorites,
         }
+    }
+
+    /// The id of the thumbnail file belonging to media file `id`.
+    pub fn thumbnail_id(&self, id: &Uuid) -> Option<Uuid> {
+        let entry = self.entries.get(*self.by_id.get(id)? as usize)?;
+        Some(match &entry.file.media {
+            Media::Image(image) => image.thumbnail.id,
+            Media::Video(video) => video.thumbnail.id,
+        })
+    }
+
+    /// A copy of this snapshot with one file's favourite flag changed, or `None` if the
+    /// file isn't in it. Sorting is unaffected, so only the favourites list is rebuilt.
+    pub fn with_favorite(&self, generation: u64, id: &Uuid, favorite: bool) -> Option<Self> {
+        let pos = *self.by_id.get(id)? as usize;
+        let mut file = self.entries[pos].file.clone();
+        file.is_favorite = favorite;
+        let mut entries = self.entries.clone();
+        entries[pos] = Arc::new(Entry {
+            rowid: self.entries[pos].rowid,
+            file,
+        });
+        Some(Self::from_shared(generation, entries))
+    }
+
+    /// A copy of this snapshot without the files in `ids`.
+    pub fn without(&self, generation: u64, ids: &HashSet<Uuid>) -> Self {
+        let entries = self
+            .entries
+            .iter()
+            .filter(|e| !ids.contains(&e.file.id))
+            .cloned()
+            .collect();
+        Self::from_shared(generation, entries)
     }
 
     /// Positions (into `entries`) of the files matching `kind`; `None` means all of them.
@@ -143,6 +189,20 @@ impl ListingIndex {
             .as_ref()
             .filter(|s| s.generation == generation)
             .cloned()
+    }
+
+    /// Replaces the stored snapshot with `patch(stored)` if it is exactly the generation
+    /// before `to`, i.e. nothing else has changed since. Any other state is left alone: the
+    /// next read sees the generation mismatch and rebuilds, which is always correct.
+    pub async fn apply(&self, to: u64, patch: impl FnOnce(&Snapshot) -> Option<Snapshot>) {
+        let mut current = self.current.write().await;
+        if let Some(next) = current
+            .as_ref()
+            .filter(|s| s.generation + 1 == to)
+            .and_then(|s| patch(s))
+        {
+            *current = Some(Arc::new(next));
+        }
     }
 
     /// The snapshot for `current_generation`, building it with `build` if the stored one is
@@ -288,6 +348,45 @@ mod tests {
                 assert_eq!(random_key(rowid, seed), expected as u64, "rowid {rowid} seed {seed}");
             }
         }
+    }
+
+    #[test]
+    fn with_favorite_and_without_patch_every_view() {
+        let s = snapshot();
+        let id = |i: u128| Uuid::from_u128(i);
+        let patched = s.with_favorite(1, &id(2), true).unwrap();
+        let (total, page) = patched.page(&query(FileQueryType::Favorite, 1, 10, "created_at", "desc", None));
+        assert_eq!((total, ids(&page)), (3, vec![6, 3, 2]));
+        let patched = patched.with_favorite(2, &id(3), false).unwrap();
+        let (_, page) = patched.page(&query(FileQueryType::Favorite, 1, 10, "created_at", "desc", None));
+        assert_eq!(ids(&page), vec![6, 2]);
+        assert!(s.with_favorite(1, &id(99), true).is_none());
+        // The original is untouched: readers holding it keep a consistent view.
+        assert_eq!(s.count(&FileQueryType::Favorite), 2);
+
+        let gone: HashSet<Uuid> = [id(2), id(3)].into();
+        let trimmed = s.without(1, &gone);
+        let (total, page) = trimmed.page(&query(FileQueryType::All, 1, 10, "created_at", "asc", None));
+        assert_eq!((total, ids(&page)), (4, vec![1, 4, 5, 6]));
+        assert_eq!(trimmed.count(&FileQueryType::Video), 2);
+        assert_eq!(trimmed.count(&FileQueryType::Favorite), 1);
+        assert!(trimmed.thumbnail_id(&id(2)).is_none());
+        assert!(trimmed.thumbnail_id(&id(4)).is_some());
+    }
+
+    #[tokio::test]
+    async fn apply_only_patches_the_directly_preceding_generation() {
+        let index = ListingIndex::default();
+        index.get(|| 1, |g| async move { Ok(snapshot_at(g)) }).await.unwrap();
+        let bump = |s: &Snapshot| Some(Snapshot::from_sorted(s.generation + 1, vec![]));
+        index.apply(3, bump).await; // skips a generation: ignored
+        assert_eq!(index.current.read().await.as_ref().unwrap().generation, 1);
+        index.apply(2, bump).await;
+        assert_eq!(index.current.read().await.as_ref().unwrap().generation, 2);
+    }
+
+    fn snapshot_at(generation: u64) -> Snapshot {
+        Snapshot::from_sorted(generation, vec![entry(1, 1, false, false)])
     }
 
     #[tokio::test]

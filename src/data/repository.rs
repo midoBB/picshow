@@ -767,7 +767,11 @@ impl MediaRepository {
 
         // Cache invalidation
         self.cache.invalidate_stats_cache();
-        self.cache.invalidate_files_cache();
+        let generation = self.cache.invalidate_files_cache();
+        let gone: std::collections::HashSet<Uuid> = file_ids.iter().copied().collect();
+        self.listing
+            .apply(generation, |s| Some(s.without(generation, &gone)))
+            .await;
         for file_id in &file_ids {
             self.cache.invalidate_file_cache(file_id);
             self.cache.invalidate_favorite_status_cache(file_id);
@@ -1340,8 +1344,12 @@ impl MediaRepository {
             file_id, !is_favorite
         );
         self.cache.invalidate_favorite_status_cache(&file_id);
-        self.cache.invalidate_files_cache();
         tx.commit().await?;
+        // After the commit, so a listing rebuilt in between can't read the old flag.
+        let generation = self.cache.invalidate_files_cache();
+        self.listing
+            .apply(generation, |s| s.with_favorite(generation, &file_id, new_fav))
+            .await;
         Ok(())
     }
 
@@ -1408,17 +1416,31 @@ impl MediaRepository {
         Ok(())
     }
 
-    pub async fn get_files(
-        &self,
-        query: FilledFileQuery,
-    ) -> Result<(Pagination, Vec<FilledMediaFile>)> {
-        let snapshot = self
-            .listing
+    /// Bytes of the thumbnail for media file `id`, with the thumbnail's own id (which never
+    /// changes for a given image, so it works as an ETag). `None` if there is no such file.
+    pub async fn thumbnail_id_for(&self, id: Uuid) -> Result<Option<Uuid>> {
+        let snapshot = self.listing_snapshot().await?;
+        Ok(snapshot.thumbnail_id(&id))
+    }
+
+    pub async fn read_thumbnail_file(&self, thumbnail_id: Uuid) -> Result<Option<Vec<u8>>> {
+        self.thumbs.get(&thumbnail_id).await
+    }
+
+    async fn listing_snapshot(&self) -> Result<Arc<Snapshot>> {
+        self.listing
             .get(
                 || self.cache.files_generation(),
                 |generation| self.build_listing_snapshot(generation),
             )
-            .await?;
+            .await
+    }
+
+    pub async fn get_files(
+        &self,
+        query: FilledFileQuery,
+    ) -> Result<(Pagination, Vec<FilledMediaFile>)> {
+        let snapshot = self.listing_snapshot().await?;
         let (total_records, filled_files) = snapshot.page(&query);
 
         let page_size = query.page_size.max(1);
