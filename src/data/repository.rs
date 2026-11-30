@@ -19,6 +19,13 @@ use crate::clustering::features::ImageFeatures;
 use crate::config::AppConfig;
 use crate::server::{FileQueryType, FilledFileQuery};
 
+use super::thumbnail_store::ThumbnailStore;
+
+/// Thumbnail bytes live in the `ThumbnailStore`; the `thumbnails.data` column is kept (so old
+/// databases and the schema stay valid) but written empty. Rows from before the move still
+/// hold their bytes until `migrate_thumbnails_to_files` has run.
+const NO_BLOB: &[u8] = &[];
+
 #[derive(Clone, Debug)]
 pub struct MediaRepository {
     read_pool: sqlx::SqlitePool,
@@ -26,6 +33,7 @@ pub struct MediaRepository {
     write_semaphore: Arc<Semaphore>,
     lock_semaphore: Arc<Semaphore>,
     cache: AppCache,
+    thumbs: ThumbnailStore,
 }
 
 impl MediaRepository {
@@ -122,6 +130,12 @@ impl MediaRepository {
             write_semaphore: Arc::new(Semaphore::new(1)),
             lock_semaphore: Arc::new(Semaphore::new(1)),
             cache,
+            thumbs: ThumbnailStore::new(
+                Path::new(&db_path)
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("thumbs"),
+            ),
         };
 
         repo.init_schema().await?;
@@ -168,6 +182,141 @@ impl MediaRepository {
         Ok(())
     }
 
+    /// Thumbnail bytes for `id`: the legacy in-database copy if one is still there,
+    /// otherwise the file. A missing thumbnail yields empty bytes (and a warning) rather
+    /// than failing the whole request that happened to need it.
+    async fn thumb_bytes(&self, id: Uuid, db_data: Vec<u8>) -> Vec<u8> {
+        if !db_data.is_empty() {
+            return db_data;
+        }
+        match self.thumbs.get(&id).await {
+            Ok(Some(data)) => data,
+            Ok(None) => {
+                tracing::warn!(thumbnail = %id, "thumbnail file is missing");
+                Vec::new()
+            }
+            Err(e) => {
+                error!(thumbnail = %id, "failed to read thumbnail file: {e:?}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Deleting a media file only cascades to the join tables, so its video row and its
+    /// thumbnail used to be kept forever. Drops videos no media file points at and
+    /// thumbnails no image or video points at, together with their files.
+    /// Returns (images deleted, videos deleted, thumbnails deleted).
+    pub async fn purge_orphaned_media(&self) -> Result<(i64, u64, usize)> {
+        // Orphaned images (and their cluster members) first: they are what keeps most
+        // thumbnails referenced after their file is gone.
+        let (_, images) = self.cleanup_orphaned_data().await?;
+        let write = self.get_write_conn().await?;
+        let videos = sqlx::query(
+            "DELETE FROM videos WHERE id NOT IN (SELECT video_id FROM media_videos)",
+        )
+        .execute(&*write)
+        .await?
+        .rows_affected();
+
+        let orphan_ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"SELECT id FROM thumbnails WHERE id NOT IN (
+                   SELECT thumbnail_id FROM images WHERE thumbnail_id IS NOT NULL
+                   UNION
+                   SELECT thumbnail_id FROM videos WHERE thumbnail_id IS NOT NULL
+               )"#,
+        )
+        .fetch_all(&*write)
+        .await?;
+        // Chunked so a large purge doesn't become one huge journaled transaction.
+        for chunk in orphan_ids.chunks(500) {
+            let placeholders = ["?"].repeat(chunk.len()).join(",");
+            let sql = format!("DELETE FROM thumbnails WHERE id IN ({placeholders})");
+            chunk
+                .iter()
+                .fold(sqlx::query(&sql), |q, id| q.bind(id))
+                .execute(&*write)
+                .await?;
+        }
+        for id in &orphan_ids {
+            self.thumbs.remove(id).await?;
+        }
+        Ok((images, videos, orphan_ids.len()))
+    }
+
+    async fn purge_after_delete(&self) {
+        if let Err(e) = self.purge_orphaned_media().await {
+            error!("Failed to purge orphaned media after delete: {e:?}");
+        }
+    }
+
+    /// Removes thumbnail files no row refers to (left by a rolled-back insert, say).
+    pub(crate) async fn sweep_orphan_thumbnail_files(&self, min_age: Duration) -> Result<usize> {
+        let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM thumbnails")
+            .fetch_all(self.get_read_conn())
+            .await?;
+        self.thumbs.sweep(ids.into_iter().collect(), min_age).await
+    }
+
+    /// One-off move of thumbnail bytes from the database into the thumbnail store.
+    ///
+    /// Resumable and crash-safe: each file is fsynced before its row is blanked, and a
+    /// row that still holds bytes is simply picked up again. Run with the server stopped.
+    pub async fn migrate_thumbnails_to_files(&self) -> Result<()> {
+        use futures::{StreamExt, TryStreamExt};
+
+        let (images, videos, thumbnails) = self.purge_orphaned_media().await?;
+        info!(
+            "Removed {images} orphaned images, {videos} orphaned videos and {thumbnails} unreferenced thumbnails"
+        );
+
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM thumbnails WHERE length(data) > 0")
+                .fetch_one(self.get_read_conn())
+                .await?;
+        info!("Moving {total} thumbnails out of the database");
+
+        let mut last_rowid = 0i64;
+        let mut moved = 0usize;
+        loop {
+            let rows = sqlx::query(
+                "SELECT rowid, id, data FROM thumbnails
+                 WHERE rowid > ? AND length(data) > 0 ORDER BY rowid LIMIT 100",
+            )
+            .bind(last_rowid)
+            .fetch_all(self.get_read_conn())
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut batch: Vec<(Uuid, Vec<u8>)> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                last_rowid = row.get("rowid");
+                batch.push((row.get("id"), row.get("data")));
+            }
+            futures::stream::iter(batch.iter())
+                .map(|(id, data)| self.thumbs.put(id, data))
+                .buffer_unordered(8)
+                .try_collect::<Vec<_>>()
+                .await?;
+
+            let mut tx = self.get_write_conn().await?.begin().await?;
+            for (id, _) in &batch {
+                sqlx::query("UPDATE thumbnails SET data = X'' WHERE id = ?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+
+            moved += batch.len();
+            info!("Moved {moved}/{total} thumbnails");
+        }
+
+        let swept = self.sweep_orphan_thumbnail_files(Duration::ZERO).await?;
+        info!("Moved {moved} thumbnails; removed {swept} stray files. Reclaiming database space...");
+        self.perform_maintenance().await
+    }
+
     pub async fn perform_maintenance(&self) -> Result<()> {
         use tracing::{debug, info};
 
@@ -177,6 +326,16 @@ impl MediaRepository {
         sqlx::query("PRAGMA incremental_vacuum")
             .execute(self.get_write_conn().await?.borrow())
             .await?;
+
+        debug!("Removing stray thumbnail files...");
+        match self
+            .sweep_orphan_thumbnail_files(Duration::from_secs(600))
+            .await
+        {
+            Ok(0) => {}
+            Ok(n) => info!("Removed {n} stray thumbnail files"),
+            Err(e) => error!("Failed to sweep thumbnail files: {e:?}"),
+        }
 
         debug!("Analyzing database statistics...");
         sqlx::query("PRAGMA analyze")
@@ -305,11 +464,12 @@ impl MediaRepository {
             .fetch_one(self.get_read_conn())
             .await?;
 
+        let thumb_id: Uuid = row.get("thumb_id");
         let thumbnail = Thumbnail {
-            id: row.get("thumb_id"),
+            id: thumb_id,
             width: row.get("thumb_width"),
             height: row.get("thumb_height"),
-            data: row.get("thumb_data"),
+            data: self.thumb_bytes(thumb_id, row.get("thumb_data")).await,
         };
 
         let mime_type = match media_file.mime_type.clone() {
@@ -566,6 +726,7 @@ impl MediaRepository {
             self.cache.invalidate_file_cache(file_id);
             self.cache.invalidate_favorite_status_cache(file_id);
         }
+        self.purge_after_delete().await;
         Ok(())
     }
 
@@ -690,7 +851,8 @@ impl MediaRepository {
         let thumb_id = image.thumbnail.id;
         let thumb_width = image.thumbnail.width;
         let thumb_height = image.thumbnail.height;
-        let thumb_data = &image.thumbnail.data;
+        self.thumbs.put(&thumb_id, &image.thumbnail.data).await?;
+        let thumb_data = NO_BLOB;
         sqlx::query!(
             r#"INSERT INTO thumbnails (id, width, height, data) VALUES (?, ?, ?, ?)"#,
             thumb_id,
@@ -760,6 +922,7 @@ impl MediaRepository {
         debug!("Saving image to database {}", media_file.filename);
         let image = media_file.media.as_image().expect("Should be an image");
         let thumbnail = image.thumbnail.clone();
+        self.thumbs.put(&thumbnail.id, &thumbnail.data).await?;
 
         let mut tx = self.get_write_conn().await?.begin().await?;
 
@@ -768,7 +931,7 @@ impl MediaRepository {
             thumbnail.id,
             thumbnail.width,
             thumbnail.height,
-            thumbnail.data,
+            NO_BLOB,
         )
         .execute(&mut *tx)
         .await?;
@@ -841,7 +1004,8 @@ impl MediaRepository {
         let thumb_id = video.thumbnail.id;
         let thumb_width = video.thumbnail.width;
         let thumb_height = video.thumbnail.height;
-        let thumb_data = &video.thumbnail.data;
+        self.thumbs.put(&thumb_id, &video.thumbnail.data).await?;
+        let thumb_data = NO_BLOB;
         sqlx::query!(
             r#"INSERT INTO thumbnails (id, width, height, data) VALUES (?, ?, ?, ?)"#,
             thumb_id,
@@ -902,6 +1066,7 @@ impl MediaRepository {
         debug!("Saving video to database {}", media_file.filename);
         let video = media_file.media.as_video().expect("Should be a video");
         let thumbnail = video.thumbnail.clone();
+        self.thumbs.put(&thumbnail.id, &thumbnail.data).await?;
 
         let mut tx = self.get_write_conn().await?.begin().await?;
 
@@ -910,7 +1075,7 @@ impl MediaRepository {
             thumbnail.id,
             thumbnail.width,
             thumbnail.height,
-            thumbnail.data,
+            NO_BLOB,
         )
         .execute(&mut *tx)
         .await?;
@@ -1089,6 +1254,7 @@ impl MediaRepository {
         tx.commit().await?;
         self.cache.invalidate_stats_cache();
         self.cache.invalidate_files_cache();
+        self.purge_after_delete().await;
         Ok(())
     }
 
@@ -1933,8 +2099,8 @@ impl MediaRepository {
                 std::iter::repeat_n("?".to_string(), cluster_ids.len()).collect();
             let in_clause = placeholders.join(",");
             let query_str = format!(
-                r#"SELECT cluster_id, data FROM (
-                       SELECT cm.cluster_id, t.data,
+                r#"SELECT cluster_id, thumb_id, data FROM (
+                       SELECT cm.cluster_id, t.id AS thumb_id, t.data,
                            ROW_NUMBER() OVER (PARTITION BY cm.cluster_id ORDER BY cm.hamming_distance) as rn
                        FROM cluster_members cm
                        JOIN images i ON cm.image_id = i.id
@@ -1954,7 +2120,9 @@ impl MediaRepository {
 
             for trow in thumb_rows {
                 let cid: i64 = trow.get("cluster_id");
-                let data: Vec<u8> = trow.get("data");
+                let data = self
+                    .thumb_bytes(trow.get("thumb_id"), trow.get("data"))
+                    .await;
                 let entry = thumb_map.entry(cid).or_default();
                 entry.push(format!(
                     "data:image/jpeg;base64,{}",
@@ -1991,7 +2159,7 @@ impl MediaRepository {
     ) -> Result<Vec<crate::server::ClusterImageDTO>> {
         use crate::server::ClusterImageDTO;
 
-        let rows = sqlx::query!(
+        let rows = sqlx::query(
             r#"SELECT
                 i.id,
                 mf.filename,
@@ -1999,6 +2167,7 @@ impl MediaRepository {
                 cm.is_best_shot,
                 i.width,
                 i.height,
+                t.id as thumbnail_id,
                 t.data as thumbnail_data
             FROM cluster_members cm
             JOIN images i ON cm.image_id = i.id
@@ -2007,30 +2176,33 @@ impl MediaRepository {
             JOIN thumbnails t ON i.thumbnail_id = t.id
             WHERE cm.cluster_id = ?
             ORDER BY cm.is_best_shot DESC, cm.hamming_distance ASC"#,
-            cluster_id
         )
+        .bind(cluster_id)
         .fetch_all(self.get_read_conn())
         .await?;
 
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| {
-                uuid::Uuid::from_slice(&row.id)
-                    .ok()
-                    .map(|id| ClusterImageDTO {
-                        id: id.to_string(),
-                        filename: row.filename,
-                        hamming_distance: row.hamming_distance as i32,
-                        is_best_shot: row.is_best_shot != 0,
-                        thumbnail: format!(
-                            "data:image/jpeg;base64,{}",
-                            BASE64_STANDARD.encode(row.thumbnail_data)
-                        ),
-                        width: row.width as i32,
-                        height: row.height as i32,
-                    })
-            })
-            .collect())
+        let mut images = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Ok(id) = row.try_get::<Uuid, _>("id") else {
+                continue;
+            };
+            let thumbnail = self
+                .thumb_bytes(row.get("thumbnail_id"), row.get("thumbnail_data"))
+                .await;
+            images.push(ClusterImageDTO {
+                id: id.to_string(),
+                filename: row.get("filename"),
+                hamming_distance: row.get::<i64, _>("hamming_distance") as i32,
+                is_best_shot: row.get::<i64, _>("is_best_shot") != 0,
+                thumbnail: format!(
+                    "data:image/jpeg;base64,{}",
+                    BASE64_STANDARD.encode(thumbnail)
+                ),
+                width: row.get::<i64, _>("width") as i32,
+                height: row.get::<i64, _>("height") as i32,
+            });
+        }
+        Ok(images)
     }
 
     pub async fn mark_best_shots(&self, cluster_id: i64, image_ids: &[uuid::Uuid]) -> Result<()> {
@@ -2190,6 +2362,66 @@ mod tests {
                 .collect();
             assert_ne!(rotated, orders[1], "seeds only rotate the order");
         }
+    }
+
+    #[tokio::test]
+    async fn thumbnails_live_in_files_and_are_purged_with_their_media_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(AppConfig {
+            db_path: format!("{}{}", dir.path().display(), std::path::MAIN_SEPARATOR),
+            ..AppConfig::default()
+        });
+        let repo = MediaRepository::new(AppCache::new(1), config).await?;
+
+        let thumb = Thumbnail::new(Uuid::now_v7(), 4, 3, b"jpeg".to_vec());
+        let image = Image::new(
+            Uuid::now_v7(),
+            8,
+            6,
+            &PerceptualFeatures::default(),
+            thumb.clone(),
+        );
+        let now = Utc::now();
+        let file = FilledMediaFile {
+            id: Uuid::now_v7(),
+            hash: "h".into(),
+            created_at: now,
+            filename: "a.jpg".into(),
+            size: 1,
+            media_type: MediaType::Image,
+            last_modified: now,
+            media: Media::Image(image),
+            mime_type: "image/jpeg".into(),
+            is_favorite: false,
+        };
+        let file_id = file.id;
+        repo.insert_file(file).await?;
+
+        // The bytes are in the store, not in the row, and still come back through the repository.
+        assert_eq!(repo.thumbs.get(&thumb.id).await?.as_deref(), Some(&b"jpeg"[..]));
+        let stored: i64 = sqlx::query_scalar("SELECT length(data) FROM thumbnails WHERE id = ?")
+            .bind(thumb.id)
+            .fetch_one(repo.get_read_conn())
+            .await?;
+        assert_eq!(stored, 0);
+        let MediaFile::Filled(filled) = repo.get_file_by_id(file_id, true).await? else {
+            panic!("expected a filled media file");
+        };
+        let Media::Image(read_back) = filled.media else {
+            panic!("expected an image");
+        };
+        assert_eq!(read_back.thumbnail.data, b"jpeg");
+
+        // Deleting the file must not leave the image row, thumbnail row or thumbnail file behind.
+        repo.batch_delete_files(vec![file_id]).await?;
+        assert!(repo.thumbs.get(&thumb.id).await?.is_none());
+        for table in ["thumbnails", "images"] {
+            let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(repo.get_read_conn())
+                .await?;
+            assert_eq!(n, 0, "{table} should be empty after the only file is deleted");
+        }
+        Ok(())
     }
 
     #[tokio::test]

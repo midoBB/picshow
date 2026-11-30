@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod migrate_thumbnails;
 pub mod restore;
 pub mod serve;
 
@@ -49,6 +50,10 @@ pub enum Commands {
         #[arg(required = true)]
         backup_file: PathBuf,
     },
+    #[command(
+        about = "Moves thumbnails out of the database into files and removes unreferenced rows (stop the server first)"
+    )]
+    MigrateThumbnails,
     #[command(about = "Runs the application")]
     Serve {
         #[arg(

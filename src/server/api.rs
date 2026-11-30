@@ -209,6 +209,13 @@ async fn get_thumbnail(
         return StatusCode::NOT_MODIFIED.into_response();
     }
 
+    let data = match media_file.media {
+        Media::Image(image) => image.thumbnail.data,
+        Media::Video(video) => video.thumbnail.data,
+    };
+    if data.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     (
         StatusCode::OK,
         [
@@ -216,10 +223,7 @@ async fn get_thumbnail(
             (header::LAST_MODIFIED, media_file.last_modified.to_rfc2822()),
             (header::CACHE_CONTROL, "public, max-age=12".to_string()),
         ],
-        match media_file.media {
-            Media::Image(image) => image.thumbnail.data,
-            Media::Video(video) => video.thumbnail.data,
-        },
+        data,
     )
         .into_response()
 }
