@@ -293,43 +293,15 @@ impl Handler {
         );
 
         let (thumb_width, thumb_height) = self.calculate_thumb_size(width, height);
-        let temp = tempfile::NamedTempFile::new()?;
-        let temp_path = temp
-            .path()
-            .to_str()
-            .ok_or(anyhow!("could not create temporary files"))?;
         drop(identify_perm);
-        let convert_perm = self.convert_semp.acquire().await?;
-        let mut convert_cmd = Command::new("convert");
-        convert_cmd.args([
-            path,
-            "-thumbnail",
-            format!("{}x{}", thumb_width, thumb_height).as_str(),
-            "-depth",
-            "8",
-            "-quality",
-            "85",
-            "-filter",
-            "Triangle",
-            temp_path,
-        ]);
-        let convert_output = convert_cmd.output().await?;
-        if !convert_output.status.success() {
-            return Err(anyhow!(
-                "convert command failed with status: {}",
-                convert_output.status
-            ));
-        }
-        let temp_file = File::open(temp_path).await?;
-        let mut reader = BufReader::new(temp_file);
-        let mut buf: Vec<u8> = vec![];
-        reader.read_to_end(&mut buf).await?;
+        let buf = self
+            .render_image_thumbnail(path, thumb_width, thumb_height)
+            .await?;
         let thumbnail = Thumbnail::new(uuid::Uuid::new_v4(), thumb_width, thumb_height, buf);
         let with_image = file.with_image(
             Image::new(Uuid::new_v4(), width, height, &features, thumbnail),
             full_mime,
         );
-        drop(convert_perm);
         Ok(with_image)
     }
     pub async fn handle_new_video(
@@ -404,15 +376,75 @@ impl Handler {
         let height = height?;
         let duration = probe_res.format.duration.parse::<f64>()?;
         debug!("Generating thumbnail for video {}", file.filename);
-        let screenshot_at = duration * 0.33;
         let (thumb_width, thumb_height) = self.calculate_thumb_size(width, height);
         drop(probe_perm);
+        let buf = self
+            .render_video_thumbnail(path, duration, thumb_width, thumb_height)
+            .await?;
+        let thumbnail = Thumbnail::new(uuid::Uuid::new_v4(), thumb_width, thumb_height, buf);
+        let with_video = file.with_video(
+            Video::new(
+                Uuid::new_v4(),
+                width,
+                height,
+                duration.round() as u64,
+                thumbnail,
+            ),
+            full_mime,
+        );
+        Ok(with_video)
+    }
+
+    /// Renders the thumbnail JPEG for an image at exactly `width` x `height`.
+    async fn render_image_thumbnail(&self, path: &str, width: u32, height: u32) -> Result<Vec<u8>> {
         let temp = tempfile::NamedTempFile::new()?;
         let temp_path = temp
             .path()
             .to_str()
             .ok_or(anyhow!("could not create temporary files"))?;
-        let ffmpeg_perm = self.ffmpeg_semp.acquire().await?;
+        let _convert_perm = self.convert_semp.acquire().await?;
+        let mut convert_cmd = Command::new("convert");
+        convert_cmd.args([
+            path,
+            "-thumbnail",
+            format!("{}x{}", width, height).as_str(),
+            "-depth",
+            "8",
+            "-quality",
+            "85",
+            "-filter",
+            "Triangle",
+            temp_path,
+        ]);
+        let convert_output = convert_cmd.output().await?;
+        if !convert_output.status.success() {
+            return Err(anyhow!(
+                "convert command failed with status: {}",
+                convert_output.status
+            ));
+        }
+        let mut buf: Vec<u8> = vec![];
+        BufReader::new(File::open(temp_path).await?)
+            .read_to_end(&mut buf)
+            .await?;
+        Ok(buf)
+    }
+
+    /// Renders the thumbnail JPEG for a video, a frame a third of the way in.
+    async fn render_video_thumbnail(
+        &self,
+        path: &str,
+        duration_secs: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        let screenshot_at = duration_secs * 0.33;
+        let temp = tempfile::NamedTempFile::new()?;
+        let temp_path = temp
+            .path()
+            .to_str()
+            .ok_or(anyhow!("could not create temporary files"))?;
+        let _ffmpeg_perm = self.ffmpeg_semp.acquire().await?;
         let mut ffmpeg_cmd = Command::new("ffmpeg");
         ffmpeg_cmd.args([
             "-ss",
@@ -425,7 +457,7 @@ impl Handler {
             "-vframes",
             "1",
             "-vf",
-            format!("scale={}:{}:flags=fast_bilinear", thumb_width, thumb_height).as_str(),
+            format!("scale={}:{}:flags=fast_bilinear", width, height).as_str(),
             "-f",
             "mjpeg",
             "-q:v",
@@ -440,23 +472,30 @@ impl Handler {
                 ffmpeg_output.status
             ));
         }
-        let temp_file = File::open(temp_path).await?;
-        let mut reader = BufReader::new(temp_file);
         let mut buf: Vec<u8> = vec![];
-        reader.read_to_end(&mut buf).await?;
-        let thumbnail = Thumbnail::new(uuid::Uuid::new_v4(), thumb_width, thumb_height, buf);
-        let with_video = file.with_video(
-            Video::new(
-                Uuid::new_v4(),
-                width,
-                height,
-                duration.round() as u64,
-                thumbnail,
-            ),
-            full_mime,
-        );
-        drop(ffmpeg_perm);
-        Ok(with_video)
+        BufReader::new(File::open(temp_path).await?)
+            .read_to_end(&mut buf)
+            .await?;
+        Ok(buf)
+    }
+
+    /// Re-renders the thumbnail of an already indexed file at its recorded size, so the
+    /// existing database row stays valid and only the file needs writing again.
+    pub async fn regenerate_thumbnail(
+        &self,
+        path: &str,
+        media_type: &MediaType,
+        width: u32,
+        height: u32,
+        duration_secs: u64,
+    ) -> Result<Vec<u8>> {
+        match media_type {
+            MediaType::Image => self.render_image_thumbnail(path, width, height).await,
+            MediaType::Video => {
+                self.render_video_thumbnail(path, duration_secs as f64, width, height)
+                    .await
+            }
+        }
     }
 
     fn calculate_thumb_size(&self, width: u32, height: u32) -> (u32, u32) {

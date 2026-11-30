@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod migrate_thumbnails;
+pub mod regenerate_thumbnails;
 pub mod restore;
 pub mod serve;
 
@@ -54,6 +55,10 @@ pub enum Commands {
         about = "Moves thumbnails out of the database into files and removes unreferenced rows (stop the server first)"
     )]
     MigrateThumbnails,
+    #[command(
+        about = "Renders again any thumbnail whose file is missing, from the original media file"
+    )]
+    RegenerateThumbnails,
     #[command(about = "Runs the application")]
     Serve {
         #[arg(

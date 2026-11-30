@@ -609,6 +609,18 @@ pub struct Video {
     pub thumbnail: Thumbnail,
 }
 
+/// An indexed file whose thumbnail row exists but whose thumbnail file does not.
+#[derive(Debug, Clone)]
+pub struct MissingThumbnail {
+    pub id: Uuid,
+    pub filename: String,
+    pub media_type: MediaType,
+    pub width: u32,
+    pub height: u32,
+    /// Whole seconds: the `videos.duration_ms` column has always held `duration.round()`.
+    pub duration_secs: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize, FromRow, Default)]
 pub struct Thumbnail {
     pub id: uuid::Uuid,

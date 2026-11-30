@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser};
 use picshow::cmd::backup::handle_backup;
 use picshow::cmd::migrate_thumbnails::handle_migrate_thumbnails;
+use picshow::cmd::regenerate_thumbnails::handle_regenerate_thumbnails;
 use picshow::cmd::restore::handle_restore;
 use picshow::cmd::serve::handle_serve;
 use picshow::cmd::{Cli, Commands};
@@ -67,6 +68,13 @@ async fn main() -> Result<()> {
             Commands::MigrateThumbnails => {
                 if let Err(e) = handle_migrate_thumbnails(config).await {
                     error!("Error migrating thumbnails: {}", e);
+                    std::process::exit(1);
+                }
+            }
+
+            Commands::RegenerateThumbnails => {
+                if let Err(e) = handle_regenerate_thumbnails(config).await {
+                    error!("Error regenerating thumbnails: {}", e);
                     std::process::exit(1);
                 }
             }

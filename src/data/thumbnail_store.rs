@@ -57,6 +57,20 @@ impl ThumbnailStore {
         }
     }
 
+    /// The ids among `ids` that have no (or an empty) file.
+    pub async fn retain_missing(&self, ids: Vec<Uuid>) -> Result<Vec<Uuid>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            ids.into_iter()
+                .filter(|id| {
+                    fs::metadata(store.path_for(id)).map_or(true, |m| m.len() == 0)
+                })
+                .collect()
+        })
+        .await
+        .map_err(Into::into)
+    }
+
     /// Deletes thumbnail files whose id is not in `keep`, and stale temp files left by
     /// an interrupted write. Anything newer than `min_age` is left alone: a file is
     /// written before the row that references it commits.
@@ -163,6 +177,21 @@ mod tests {
         assert_eq!(store.sweep(keep, Duration::ZERO).await?, 1);
         assert!(store.get(&orphan).await?.is_none());
         assert!(store.get(&kept).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retain_missing_reports_absent_and_empty_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ThumbnailStore::new(dir.path());
+        let (present, empty, absent) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        store.put(&present, b"x").await?;
+        store.put(&empty, b"").await?;
+        let mut missing = store.retain_missing(vec![present, empty, absent]).await?;
+        missing.sort();
+        let mut expected = vec![empty, absent];
+        expected.sort();
+        assert_eq!(missing, expected);
         Ok(())
     }
 

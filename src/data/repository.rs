@@ -185,6 +185,49 @@ impl MediaRepository {
         Ok(())
     }
 
+    /// Files whose thumbnail has neither a legacy in-row copy nor a file on disk, for example
+    /// after restoring a database-only backup. Thumbnails are derived data, so these can be
+    /// rendered again from the original.
+    pub async fn thumbnails_missing_files(&self) -> Result<Vec<MissingThumbnail>> {
+        let rows = sqlx::query(
+            r#"SELECT mf.filename, mf.media_type,
+                      t.id AS thumbnail_id, t.width AS thumb_width, t.height AS thumb_height,
+                      COALESCE(v.duration_ms, 0) AS duration_ms
+               FROM media_files mf
+               LEFT JOIN media_images mi ON mf.id = mi.media_id
+               LEFT JOIN images i ON mi.image_id = i.id
+               LEFT JOIN media_videos mv ON mf.id = mv.media_id
+               LEFT JOIN videos v ON mv.video_id = v.id
+               JOIN thumbnails t ON t.id = COALESCE(i.thumbnail_id, v.thumbnail_id)
+               WHERE length(t.data) = 0"#,
+        )
+        .fetch_all(self.get_read_conn())
+        .await?;
+        let candidates: Vec<MissingThumbnail> = rows
+            .iter()
+            .map(|row| MissingThumbnail {
+                id: row.get("thumbnail_id"),
+                filename: row.get("filename"),
+                media_type: row.get("media_type"),
+                width: row.get("thumb_width"),
+                height: row.get("thumb_height"),
+                duration_secs: row.get::<i64, _>("duration_ms") as u64,
+            })
+            .collect();
+        let ids = candidates.iter().map(|c| c.id).collect();
+        let missing: std::collections::HashSet<Uuid> =
+            self.thumbs.retain_missing(ids).await?.into_iter().collect();
+        Ok(candidates
+            .into_iter()
+            .filter(|c| missing.contains(&c.id))
+            .collect())
+    }
+
+    /// Writes a thumbnail's file again; its database row is already in place.
+    pub async fn store_thumbnail_file(&self, id: Uuid, data: &[u8]) -> Result<()> {
+        self.thumbs.put(&id, data).await
+    }
+
     /// Thumbnail bytes for `id`: the legacy in-database copy if one is still there,
     /// otherwise the file. A missing thumbnail yields empty bytes (and a warning) rather
     /// than failing the whole request that happened to need it.

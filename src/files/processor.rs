@@ -131,6 +131,12 @@ impl Processor {
         }
         self.handle_non_exsiting_files(final_processed_hashes)
             .await?;
+        if exit_option.is_none() {
+            // Self-heal thumbnails lost since the last scan (e.g. a restored backup).
+            if let Err(e) = self.regenerate_missing_thumbnails().await {
+                error!("Failed to regenerate missing thumbnails: {:?}", e);
+            }
+        }
         info!("Finished processing files");
         Ok((media_files, exit_option))
     }
@@ -292,6 +298,54 @@ impl Processor {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Renders again every thumbnail whose file is missing, from the original in the media
+    /// folder, at the size already recorded for it. Returns how many were regenerated.
+    /// A file whose original is gone or unreadable is logged and skipped.
+    pub async fn regenerate_missing_thumbnails(&self) -> Result<usize> {
+        let missing = self.repository.thumbnails_missing_files().await?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        info!("Regenerating {} missing thumbnails", missing.len());
+        let folder = PathBuf::from(self.config.folder_path.as_str());
+        let concurrency = (self.config.concurrency as usize).max(1);
+        let regenerated = AtomicUsize::new(0);
+        futures::stream::iter(missing)
+            .for_each_concurrent(concurrency, |m| {
+                let path = folder.join(&m.filename);
+                let regenerated = &regenerated;
+                async move {
+                    let result = async {
+                        let path = path
+                            .to_str()
+                            .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8"))?;
+                        let data = self
+                            .handler
+                            .regenerate_thumbnail(
+                                path,
+                                &m.media_type,
+                                m.width,
+                                m.height,
+                                m.duration_secs,
+                            )
+                            .await?;
+                        self.repository.store_thumbnail_file(m.id, &data).await
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            regenerated.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => warn!("Could not regenerate thumbnail for {}: {}", m.filename, e),
+                    }
+                }
+            })
+            .await;
+        let regenerated = regenerated.into_inner();
+        info!("Regenerated {regenerated} thumbnails");
+        Ok(regenerated)
     }
 
     async fn handle_duplicate_file(&self, filename: &str, original_filename: &str) -> Result<()> {
