@@ -9,7 +9,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -31,6 +31,9 @@ pub struct Processor {
     handler: Handler,
     pub(crate) repository: Arc<MediaRepository>,
     duplicate_path: Arc<PathBuf>,
+    /// Held while missing thumbnails are being regenerated, so the startup run and a scan's
+    /// run never redo each other's work.
+    thumbnail_job: Arc<Mutex<()>>,
 }
 
 impl Processor {
@@ -42,6 +45,7 @@ impl Processor {
             duplicate_path: Arc::new(
                 PathBuf::from(config.clone().folder_path.as_str()).join("duplicates"),
             ),
+            thumbnail_job: Arc::new(Mutex::new(())),
         }
     }
 
@@ -84,7 +88,7 @@ impl Processor {
                     let entry_arc = Arc::new(entry);
                     let _permit = semaphore_clone.acquire().await?;
                     let res = self
-                        .process_file(entry_arc.clone(), processed_hashes_clone)
+                        .process_file(entry_arc.path(), processed_hashes_clone)
                         .await;
                     if let Err(ref error) = res {
                         let filename = entry_arc
@@ -131,24 +135,26 @@ impl Processor {
         }
         self.handle_non_exsiting_files(final_processed_hashes)
             .await?;
+        if exit_option.is_none() {
+            // Self-heal thumbnails lost since the last scan (e.g. a restored backup).
+            if let Err(e) = self.regenerate_missing_thumbnails().await {
+                error!("Failed to regenerate missing thumbnails: {:?}", e);
+            }
+        }
         info!("Finished processing files");
         Ok((media_files, exit_option))
     }
     async fn process_file(
         &self,
-        entry: Arc<DirEntry>,
+        path: &Path,
         processed_hashes: Arc<Mutex<HashSet<String>>>,
     ) -> Result<MediaFile> {
-        let dir_entry = &entry.clone();
-        let filename = dir_entry
+        let filename = path
             .file_name()
-            .to_os_string()
-            .into_string()
-            .map_err(|_| anyhow::anyhow!("Couldn't get filename"))?;
-        let file_path = dir_entry
-            .path()
-            .to_str()
-            .ok_or(anyhow::anyhow!("Invalid path"))?;
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("Couldn't get filename"))?;
+        let file_path = path.to_str().ok_or(anyhow::anyhow!("Invalid path"))?;
         let file = File::open(file_path).await?;
         let metadata = file.metadata().await?;
         let created_at = chrono::Utc::now();
@@ -294,6 +300,150 @@ impl Processor {
         }
     }
 
+    /// Brings the library in line with specific paths in the media folder that changed:
+    /// a path that is gone has its record removed, one that is there is processed like a
+    /// scan would. Everything else is left alone, so this is cheap enough to run for each
+    /// new photo. Paths outside the folder (or not directly in it) are ignored.
+    pub async fn process_paths(&self, paths: Vec<PathBuf>) -> Result<PathsOutcome> {
+        let folder = PathBuf::from(self.config.folder_path.as_str());
+        let mut present = Vec::new();
+        let mut removed = 0;
+        let mut seen = HashSet::new();
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') || !seen.insert(name.clone()) {
+                continue;
+            }
+            let path = folder.join(&name);
+            match fs::metadata(&path).await {
+                Ok(m) if m.is_file() => present.push(path),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Removals first, so a rename (old name gone, new name present) is seen
+                    // as a move and not as the new name being a duplicate of the old one.
+                    if self.forget_file(&name).await? {
+                        removed += 1;
+                    }
+                }
+                Err(e) => warn!("Could not inspect {}: {}", path.display(), e),
+            }
+        }
+
+        let hashes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let concurrency = (self.config.concurrency as usize).max(1);
+        let inserted: Vec<Inserted> = futures::stream::iter(present)
+            .map(|path| {
+                let hashes = hashes.clone();
+                async move {
+                    match self.process_file(&path, hashes).await {
+                        Ok(MediaFile::Filled(file)) => Some(Inserted { path, file }),
+                        Ok(MediaFile::Unfilled(_)) => None,
+                        Err(e) => {
+                            debug!("Not adding {}: {}", path.display(), e);
+                            None
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(concurrency)
+            .filter_map(|r| async move { r })
+            .collect()
+            .await;
+
+        let mut added = 0;
+        for Inserted { path, file } in inserted {
+            added += 1;
+            if file.media_type == MediaType::Image {
+                self.cluster_new_image(file.id, &path).await;
+            }
+        }
+        Ok(PathsOutcome { added, removed })
+    }
+
+    /// Drops the record for `filename` if there is one. Returns whether there was.
+    async fn forget_file(&self, filename: &str) -> Result<bool> {
+        let Ok(file) = self.repository.get_file_by_filename(filename, false).await else {
+            return Ok(false);
+        };
+        let file: UnfilledMediaFile = file.into();
+        self.repository.batch_delete_files(vec![file.id]).await?;
+        info!("{} is gone, removed it from the library", filename);
+        Ok(true)
+    }
+
+    /// Puts a freshly added image into the existing clusters, as the backfill does.
+    async fn cluster_new_image(&self, media_file_id: uuid::Uuid, path: &Path) {
+        let Some(path) = path.to_str() else { return };
+        let result: Result<()> = async {
+            let features = self.handler.compute_perceptual_hashes(path).await?;
+            if features.is_empty() {
+                return Ok(());
+            }
+            let image_id = self.repository.resolve_image_id(media_file_id).await?;
+            crate::clustering::ClusterBuilder::new(self.repository.clone(), &self.config)
+                .add_to_clusters_multi(image_id, &features)
+                .await
+        }
+        .await;
+        if let Err(e) = result {
+            warn!("Failed to cluster new image {}: {}", path, e);
+        }
+    }
+
+    /// Renders again every thumbnail whose file is missing, from the original in the media
+    /// folder, at the size already recorded for it. Returns how many were regenerated.
+    /// A file whose original is gone or unreadable is logged and skipped.
+    pub async fn regenerate_missing_thumbnails(&self) -> Result<usize> {
+        let Ok(_running) = self.thumbnail_job.try_lock() else {
+            debug!("Thumbnail regeneration is already running");
+            return Ok(0);
+        };
+        let missing = self.repository.thumbnails_missing_files().await?;
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        info!("Regenerating {} missing thumbnails", missing.len());
+        let folder = PathBuf::from(self.config.folder_path.as_str());
+        let concurrency = (self.config.concurrency as usize).max(1);
+        let regenerated = AtomicUsize::new(0);
+        futures::stream::iter(missing)
+            .for_each_concurrent(concurrency, |m| {
+                let path = folder.join(&m.filename);
+                let regenerated = &regenerated;
+                async move {
+                    let result = async {
+                        let path = path
+                            .to_str()
+                            .ok_or_else(|| anyhow::anyhow!("path is not valid UTF-8"))?;
+                        let data = self
+                            .handler
+                            .regenerate_thumbnail(
+                                path,
+                                &m.media_type,
+                                m.width,
+                                m.height,
+                                m.duration_secs,
+                            )
+                            .await?;
+                        self.repository.store_thumbnail_file(m.id, &data).await
+                    }
+                    .await;
+                    match result {
+                        Ok(()) => {
+                            regenerated.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => warn!("Could not regenerate thumbnail for {}: {}", m.filename, e),
+                    }
+                }
+            })
+            .await;
+        let regenerated = regenerated.into_inner();
+        info!("Regenerated {regenerated} thumbnails");
+        Ok(regenerated)
+    }
+
     async fn handle_duplicate_file(&self, filename: &str, original_filename: &str) -> Result<()> {
         info!("Duplicate file found: {}", filename);
         let duplicate_path = self.duplicate_path.join(filename);
@@ -336,6 +486,24 @@ fn is_hidden(entry: &DirEntry) -> bool {
         .to_str()
         .map(|s| s.starts_with("."))
         .unwrap_or(false)
+}
+
+/// What `Processor::process_paths` changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PathsOutcome {
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl PathsOutcome {
+    pub fn changed(&self) -> bool {
+        self.added + self.removed > 0
+    }
+}
+
+struct Inserted {
+    path: PathBuf,
+    file: crate::data::FilledMediaFile,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

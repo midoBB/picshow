@@ -2,6 +2,7 @@ use anyhow::anyhow;
 use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
+use std::path::PathBuf;
 use tokio::fs::File;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::broadcast;
@@ -90,6 +91,9 @@ impl OperationLock {
 pub enum ProcessorCommand {
     DeleteFiles { ids: Vec<Uuid>, mode: DeleteMode },
     TriggerScan,
+    /// Files in the media folder that were added, changed or removed. Cheaper than
+    /// `TriggerScan`: only these paths are looked at.
+    ProcessPaths(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

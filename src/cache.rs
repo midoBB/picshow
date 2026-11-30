@@ -1,4 +1,8 @@
 use moka::future::Cache;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
@@ -7,6 +11,8 @@ use crate::{data::MediaType, server::FilledFileQuery};
 #[derive(Clone, Debug)]
 pub struct AppCache {
     pub cache: Cache<String, Vec<u8>>,
+    /// Bumped whenever the set of files, or anything shown in a listing, changes.
+    files_generation: Arc<AtomicU64>,
 }
 
 impl AppCache {
@@ -17,7 +23,10 @@ impl AppCache {
             .weigher(|_key, value: &Vec<u8>| -> u32 { value.len() as u32 })
             .max_capacity(cache_size)
             .build();
-        Self { cache }
+        Self {
+            cache,
+            files_generation: Arc::new(AtomicU64::new(0)),
+        }
     }
     pub async fn get<T>(&self, key: String) -> Option<T>
     where
@@ -57,8 +66,15 @@ impl AppCache {
         self.delete(&get_file_cache_key(file_id));
     }
 
-    pub fn invalidate_files_cache(&self) {
+    pub fn files_generation(&self) -> u64 {
+        self.files_generation.load(Ordering::SeqCst)
+    }
+
+    /// Returns the generation the change produced.
+    pub fn invalidate_files_cache(&self) -> u64 {
+        let generation = self.files_generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.delete(FILES_CACHE_PREFIX);
+        generation
     }
 
     pub fn invalidate_img_vid_thumb_cache(&self, media_file_id: &Uuid, media_type: &MediaType) {

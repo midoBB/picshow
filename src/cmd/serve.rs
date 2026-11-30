@@ -12,7 +12,7 @@ use crate::{
     clustering::ClusterBuilder,
     config::{AppConfig, ConfigManager},
     data::repository::MediaRepository,
-    files::{command_handler::CommandHandler, processor::Processor},
+    files::{command_handler::CommandHandler, processor::Processor, watcher},
     ipc::CommandChannels,
     server::api,
     settings::SettingsManager,
@@ -33,6 +33,7 @@ pub async fn handle_serve(config: &AppConfig, cli_port: Option<u16>) -> Result<(
     let command_shutdown = shutdown_tx.subscribe();
     let api_shutdown = shutdown_tx.subscribe();
     let backup_shutdown = shutdown_tx.subscribe();
+    let watcher_shutdown = shutdown_tx.subscribe();
 
     // Initialize ConfigManager
     let config_manager = ConfigManager::new((*config).clone()).await?;
@@ -53,6 +54,22 @@ pub async fn handle_serve(config: &AppConfig, cli_port: Option<u16>) -> Result<(
         channels.status_tx,
     );
     let processor = Processor::new(config.clone(), repository.clone());
+
+    // Render again any thumbnail whose file is missing (e.g. after restoring a database-only
+    // backup). In the background so startup isn't held up; scans run the same job afterwards.
+    let thumbnail_processor = processor.clone();
+    let thumbnail_shutdown = shutdown_tx.subscribe();
+    let thumbnail_handle = tokio::spawn(async move {
+        let mut shutdown_rx = thumbnail_shutdown;
+        tokio::select! {
+            result = thumbnail_processor.regenerate_missing_thumbnails() => {
+                if let Err(e) = result {
+                    error!("Failed to regenerate missing thumbnails: {:?}", e);
+                }
+            }
+            _ = shutdown_rx.recv() => debug!("Stopping thumbnail regeneration"),
+        }
+    });
 
     let settings_manager = SettingsManager::new(config_manager.clone()).await;
     let auto_refresh_enabled = config.auto_refresh_enabled;
@@ -86,6 +103,17 @@ pub async fn handle_serve(config: &AppConfig, cli_port: Option<u16>) -> Result<(
             command_rx,
         )
         .await
+    });
+    // Pick up files as they arrive. The periodic scan stays on as the fallback, for what
+    // the watcher can't see (network mounts) or loses (event overflow).
+    let watcher_handle = tokio::spawn({
+        let config = config.clone();
+        let command_tx = api_command_tx.clone();
+        async move {
+            if let Err(e) = watcher::run_watcher(config, command_tx, watcher_shutdown).await {
+                error!("File watcher not running, relying on periodic scans: {:#}", e);
+            }
+        }
     });
     let api_handle = tokio::spawn(api::run_server(
         config.clone(),
@@ -123,7 +151,9 @@ pub async fn handle_serve(config: &AppConfig, cli_port: Option<u16>) -> Result<(
         processorer_handle,
         api_handle,
         command_handle,
-        backup_handle
+        backup_handle,
+        thumbnail_handle,
+        watcher_handle
     );
     repository.cleanup().await?;
     Ok(())
@@ -264,6 +294,14 @@ async fn process_files(
                 break Ok(());
             }
             command = command_rx.recv() => {
+                if let Ok(crate::ipc::ProcessorCommand::ProcessPaths(paths)) = command {
+                    let _permit = semaphore.acquire().await;
+                    if _permit.is_err() {
+                        continue;
+                    }
+                    process_changed_paths(&processor, paths, &status_tx).await;
+                    continue;
+                }
                 if let Ok(crate::ipc::ProcessorCommand::TriggerScan) = command {
                     let _permit = semaphore.acquire().await;
                     if _permit.is_err() {
@@ -345,6 +383,29 @@ fn port_is_available(port: u16) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Handles files the watcher saw arrive or leave, without a full scan.
+async fn process_changed_paths(
+    processor: &Processor,
+    paths: Vec<std::path::PathBuf>,
+    status_tx: &tokio::sync::broadcast::Sender<crate::ipc::ProcessorStatus>,
+) {
+    let _ = status_tx.send(crate::ipc::ProcessorStatus::ProcessingStarted);
+    match processor.process_paths(paths).await {
+        Ok(outcome) if outcome.changed() => {
+            info!(
+                "Watcher: {} file(s) added, {} removed",
+                outcome.added, outcome.removed
+            );
+            if let Err(e) = processor.repository.recreate_stats().await {
+                error!("Failed to recreate stats: {:?}", e);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => error!("Failed to process changed files: {:?}", e),
+    }
+    let _ = status_tx.send(crate::ipc::ProcessorStatus::ProcessingFinished);
 }
 
 async fn rebuild_clusters(processor: &Processor) {

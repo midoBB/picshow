@@ -165,24 +165,54 @@ async fn get_thumbnail(
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let file_id = match Uuid::parse_str(&id) {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::error!("Failed to parse file id: {:?}", e);
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                axum::response::Json(json!({"error": "Invalid file id"})),
-            )
-                .into_response();
-        }
+    let Ok(file_id) = Uuid::parse_str(&id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::response::Json(json!({"error": "Invalid file id"})),
+        )
+            .into_response();
     };
+
+    // Fast path: the listing index maps the file to its thumbnail id without touching the
+    // database, and a thumbnail never changes under its id, so it doubles as the ETag.
+    if let Ok(Some(thumb_id)) = state.repo.thumbnail_id_for(file_id).await {
+        let etag = format!("\"{}\"", thumb_id.simple());
+        let cache_headers = [
+            (header::ETAG, etag.clone()),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            ),
+        ];
+        let unchanged = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+        if unchanged {
+            return (StatusCode::NOT_MODIFIED, cache_headers).into_response();
+        }
+        match state.repo.read_thumbnail_file(thumb_id).await {
+            Ok(Some(data)) if !data.is_empty() => {
+                return (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/jpeg".to_string())],
+                    cache_headers,
+                    data,
+                )
+                    .into_response();
+            }
+            Ok(_) => {} // no file yet (legacy in-row copy, or regenerating): use the slow path
+            Err(e) => tracing::error!("Failed to read thumbnail file: {e:?}"),
+        }
+    }
+
     let media_file = match state.repo.get_file_by_id(file_id, true).await {
         Ok(file) => match FilledMediaFile::try_from(file) {
             Ok(filled) => filled,
             Err(e) => {
                 tracing::error!("Failed to convert media file: {:?}", e);
                 return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    StatusCode::INTERNAL_SERVER_ERROR,
                     axum::response::Json(json!({"error": "Failed to convert media file"})),
                 )
                     .into_response();
@@ -190,36 +220,23 @@ async fn get_thumbnail(
         },
         Err(e) => {
             tracing::error!("Failed to get file: {:?}", e);
-            return (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::response::Json(json!({"error": "Failed to get file"})),
-            )
-                .into_response();
+            return StatusCode::NOT_FOUND.into_response();
         }
     };
-
-    // Check If-Modified-Since header
-    if headers
-        .get(header::IF_MODIFIED_SINCE)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| DateTime::parse_from_rfc2822(s).ok())
-        .is_some_and(|if_modified_since| media_file.last_modified <= if_modified_since)
-    {
-        debug!("Returning 304 Not Modified");
-        return StatusCode::NOT_MODIFIED.into_response();
+    let data = match media_file.media {
+        Media::Image(image) => image.thumbnail.data,
+        Media::Video(video) => video.thumbnail.data,
+    };
+    if data.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
     }
-
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/jpeg".to_string()),
-            (header::LAST_MODIFIED, media_file.last_modified.to_rfc2822()),
             (header::CACHE_CONTROL, "public, max-age=12".to_string()),
         ],
-        match media_file.media {
-            Media::Image(image) => image.thumbnail.data,
-            Media::Video(video) => video.thumbnail.data,
-        },
+        data,
     )
         .into_response()
 }

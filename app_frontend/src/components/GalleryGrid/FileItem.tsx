@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React from "react";
 import { FaRegPlayCircle } from "react-icons/fa";
-import { useThumbnail } from "@/queries/loaders";
+import { BASE_URL } from "@/queries/api";
 import type { FileItemProps } from "@/types/gallery";
 
 export const FileItem = React.memo(
@@ -12,39 +12,6 @@ export const FileItem = React.memo(
     onClick,
     isSelected,
   }: FileItemProps) => {
-    const ref = useRef<HTMLDivElement>(null);
-    const [isIntersecting, setIsIntersecting] = useState(false);
-
-    useEffect(() => {
-      const observer = new IntersectionObserver(
-        (entries) => {
-          entries.forEach((entry) => {
-            if (entry.isIntersecting) {
-              setIsIntersecting(true);
-              observer.unobserve(entry.target);
-            }
-          });
-        },
-        {
-          rootMargin: "50px",
-        },
-      );
-
-      if (ref.current) {
-        observer.observe(ref.current);
-      }
-
-      return () => {
-        if (ref.current) {
-          observer.unobserve(ref.current);
-        }
-      };
-    }, []);
-
-    const { data: thumbnailUrl, isLoading } = useThumbnail(
-      isIntersecting ? file.Id : "",
-    );
-
     const aspectRatio = file.Image
       ? file.Image.ThumbnailWidth / file.Image.ThumbnailHeight
       : file.Video
@@ -53,7 +20,6 @@ export const FileItem = React.memo(
 
     return (
       <div
-        ref={ref}
         className={`cursor-pointer group ${isSelected ? "border-2 border-blue-500 rounded-lg" : ""}`}
         onContextMenu={(e) => onContextMenu(e, file.Id)}
         onClick={() => onClick(virtualRow.index, file.Id)}
@@ -72,26 +38,22 @@ export const FileItem = React.memo(
             className="absolute w-full h-full object-cover rounded-lg transform group-hover:scale-105 transition duration-300 ease-out"
             style={{ aspectRatio }}
           >
-            {isLoading && (
-              <div className="absolute inset-0 flex items-center justify-center bg-gray-100 dark:bg-gray-800">
-                <div className="animate-spin rounded-full h-8 w-8 border-t-2 border-b-2 border-blue-500"></div>
-              </div>
-            )}
-
-            {thumbnailUrl && (
-              <>
-                <img
-                  src={thumbnailUrl}
-                  alt={file.Filename}
-                  className="w-full h-full object-cover rounded-lg"
-                />
-                {file.Video && (
-                  <div className="absolute inset-0 flex items-center justify-center">
-                    <FaRegPlayCircle className="text-white h-16 w-16 text-4xl opacity-70" />
-                  </div>
-                )}
-              </>
-            )}
+            <div className="absolute inset-0 bg-gray-100 dark:bg-gray-800" />
+            <>
+              {/* The browser fetches, caches (immutable) and cancels these itself. */}
+              <img
+                src={`${BASE_URL}/thumbnail/${file.Id}`}
+                alt={file.Filename}
+                loading="lazy"
+                decoding="async"
+                className="w-full h-full object-cover rounded-lg"
+              />
+              {file.Video && (
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <FaRegPlayCircle className="text-white h-16 w-16 text-4xl opacity-70" />
+                </div>
+              )}
+            </>
           </div>
         </figure>
 

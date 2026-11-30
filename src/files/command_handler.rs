@@ -93,6 +93,9 @@ impl CommandHandler {
                                 ProcessorCommand::TriggerScan => {
                                     debug!("TriggerScan command received");
                                 }
+                                ProcessorCommand::ProcessPaths(_) => {
+                                    // Handled by the processor loop in `serve`.
+                                }
                             }
                         },
                         Err(_) => {
