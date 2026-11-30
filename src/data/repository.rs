@@ -17,8 +17,9 @@ use super::*;
 use crate::cache::{self, AppCache};
 use crate::clustering::features::ImageFeatures;
 use crate::config::AppConfig;
-use crate::server::{FileQueryType, FilledFileQuery};
+use crate::server::FilledFileQuery;
 
+use super::listing_index::{Entry, ListingIndex, Snapshot};
 use super::thumbnail_store::ThumbnailStore;
 
 /// Thumbnail bytes live in the `ThumbnailStore`; the `thumbnails.data` column is kept (so old
@@ -34,6 +35,7 @@ pub struct MediaRepository {
     lock_semaphore: Arc<Semaphore>,
     cache: AppCache,
     thumbs: ThumbnailStore,
+    listing: Arc<ListingIndex>,
 }
 
 impl MediaRepository {
@@ -130,6 +132,7 @@ impl MediaRepository {
             write_semaphore: Arc::new(Semaphore::new(1)),
             lock_semaphore: Arc::new(Semaphore::new(1)),
             cache,
+            listing: Arc::new(ListingIndex::default()),
             thumbs: ThumbnailStore::new(
                 Path::new(&db_path)
                     .parent()
@@ -751,12 +754,14 @@ impl MediaRepository {
         .fetch_optional(&mut *tx)
         .await?;
 
+        let mut updated_in_place = false;
         match (existing_by_hash, existing_by_filename) {
             (Some(mut existing_by_hash), _) => {
                 // File with same hash exists - check if it's the same filename
                 if existing_by_hash.filename == media_file.filename {
                     // Same file, check if it needs updating
                     if existing_by_hash.last_modified != media_file.last_modified {
+                        updated_in_place = true;
                         // Update the existing file
                         self.update_file_in_transaction(
                             &mut tx,
@@ -770,6 +775,10 @@ impl MediaRepository {
                         existing_by_hash.size = media_file.size;
                     }
                     tx.commit().await?;
+                    if updated_in_place {
+                        // size / last_modified appear in listings
+                        self.cache.invalidate_files_cache();
+                    }
                     return Ok(MediaFile::Unfilled(existing_by_hash));
                 } else {
                     // Different filename but same hash - this is a duplicate
@@ -1360,25 +1369,17 @@ impl MediaRepository {
         &self,
         query: FilledFileQuery,
     ) -> Result<(Pagination, Vec<FilledMediaFile>)> {
-        let cache_key = cache::get_files_cache_key(&query);
+        let snapshot = self
+            .listing
+            .get(
+                || self.cache.files_generation(),
+                |generation| self.build_listing_snapshot(generation),
+            )
+            .await?;
+        let (total_records, filled_files) = snapshot.page(&query);
 
-        // Check cache for all queries, including random ordered ones
-        if let Some(result) = self
-            .cache
-            .get::<(Pagination, Vec<FilledMediaFile>)>(cache_key.clone())
-            .await
-        {
-            return Ok(result);
-        }
-        let stats = self.get_stats().await?;
-        let total_records = match query.file_type {
-            FileQueryType::Image => stats.images,
-            FileQueryType::Video => stats.videos,
-            FileQueryType::Favorite => stats.favorites,
-            _ => stats.count,
-        };
-        let total_pages = (total_records as f64 / query.page_size as f64).ceil() as u32;
-        let offset = (query.page - 1) * query.page_size;
+        let page_size = query.page_size.max(1);
+        let total_pages = total_records.div_ceil(page_size);
         let pagination = Pagination {
             count: total_records,
             current_page: query.page,
@@ -1394,141 +1395,106 @@ impl MediaRepository {
                 None
             },
         };
+        Ok((pagination, filled_files))
+    }
 
-        // Optimize random ordering with proper seeded randomness
-        let order_by = match query.order.as_str() {
-            "random" => {
-                if let Some(seed) = query.seed {
-                    random_order_expr("mf.rowid", seed)
-                } else {
-                    "RANDOM()".to_string()
-                }
-            }
-            _ => "mf.created_at".to_string(),
-        };
-        // Only ever interpolate a known keyword, never the raw query string.
-        // Random order has always ignored the requested direction; keep it that way so
-        // a given seed yields the same shuffle.
-        let direction = if query.order == "random" || query.direction.eq_ignore_ascii_case("asc") {
-            "ASC"
-        } else {
-            "DESC"
-        };
-
-        let only_favs = if query.file_type == FileQueryType::Favorite {
-            "AND mf.is_favorite = 1"
-        } else {
-            ""
-        };
-        let mime_cond = match query.file_type {
-            FileQueryType::Image => "AND mf.media_type = 'Image'",
-            FileQueryType::Video => "AND mf.media_type = 'Video'",
-            _ => "",
-        };
-
-        // Pick the page of ids first (an index walk, no joins, no blobs), then join
-        // media details for just those rows. Thumbnail bytes are deliberately not
-        // selected: the list DTO never serialises them and clients fetch them from
-        // /thumbnail/:id.
-        let query_str = format!(
-            r#"WITH page AS (
-                SELECT mf.id AS id, {order_by} AS ord
-                FROM media_files mf
-                WHERE 1=1 {only_favs} {mime_cond}
-                ORDER BY {order_by} {direction}
-                LIMIT {limit} OFFSET {offset}
-            )
-            SELECT
+    /// Loads every media file, oldest first, for the listing index. Thumbnail bytes are
+    /// not selected: listings never carry them and clients fetch /thumbnail/:id.
+    async fn build_listing_snapshot(&self, generation: u64) -> Result<Snapshot> {
+        let rows = sqlx::query(
+            r#"SELECT
+                mf.rowid AS rid,
                 mf.id, mf.hash, mf.created_at, mf.filename, mf.size, mf.media_type,
                 mf.last_modified, mf.is_favorite, mf.mime_type,
                 COALESCE(i.id, v.id) as media_id,
-                 COALESCE(i.width, v.width) as width,
-                 COALESCE(i.height, v.height) as height,
-                 i.perceptual_hash,
-                 i.perceptual_hash_center,
-                 i.perceptual_hash_tl,
-                 i.perceptual_hash_tr,
-                 i.perceptual_hash_bl,
-                 i.perceptual_hash_br,
-                 COALESCE(v.duration_ms, 0) as duration_ms,
-                 t.id as thumbnail_id, t.width as thumb_width, t.height as thumb_height
-             FROM page p
-            JOIN media_files mf ON mf.id = p.id
+                COALESCE(i.width, v.width) as width,
+                COALESCE(i.height, v.height) as height,
+                i.perceptual_hash,
+                i.perceptual_hash_center,
+                i.perceptual_hash_tl,
+                i.perceptual_hash_tr,
+                i.perceptual_hash_bl,
+                i.perceptual_hash_br,
+                COALESCE(v.duration_ms, 0) as duration_ms,
+                t.id as thumbnail_id, t.width as thumb_width, t.height as thumb_height
+            FROM media_files mf
             LEFT JOIN media_images mi ON mf.id = mi.media_id
             LEFT JOIN images i ON mi.image_id = i.id
             LEFT JOIN media_videos mv ON mf.id = mv.media_id
             LEFT JOIN videos v ON mv.video_id = v.id
             LEFT JOIN thumbnails t ON t.id = COALESCE(i.thumbnail_id, v.thumbnail_id)
-            ORDER BY p.ord {direction}"#,
-            limit = query.page_size,
-        );
+            ORDER BY mf.created_at ASC, mf.rowid ASC"#,
+        )
+        .fetch_all(self.get_read_conn())
+        .await?;
 
-        let rows = sqlx::query(&query_str)
-            .fetch_all(self.get_read_conn())
-            .await?;
-
-        let filled_files: Vec<FilledMediaFile> = rows
-            .into_iter()
+        let entries = rows
+            .iter()
             .map(|row| {
-                let media_file = UnfilledMediaFile {
-                    id: row.get("id"),
-                    hash: row.get("hash"),
-                    created_at: row.get("created_at"),
-                    filename: row.get("filename"),
-                    size: row.get("size"),
-                    media_type: row.get("media_type"),
-                    last_modified: row.get("last_modified"),
-                    is_favorite: row.get("is_favorite"),
-                    mime_type: row.get("mime_type"),
-                    media: None,
-                };
-
-                let thumbnail = Thumbnail {
-                    id: row.get("thumbnail_id"),
-                    width: row.get("thumb_width"),
-                    height: row.get("thumb_height"),
-                    data: Vec::new(),
-                };
-
-                let mime_type = match media_file.mime_type.clone() {
-                    Some(mime) => mime,
-                    None => return Err(anyhow::anyhow!("Missing mime_type for media file")),
-                };
-                match media_file.media_type {
-                    MediaType::Image => {
-                        let image = Image {
-                            id: row.get("media_id"),
-                            width: row.get("width"),
-                            height: row.get("height"),
-                            perceptual_hash: row.try_get("perceptual_hash").ok(),
-                            perceptual_hash_center: row.try_get("perceptual_hash_center").ok(),
-                            perceptual_hash_tl: row.try_get("perceptual_hash_tl").ok(),
-                            perceptual_hash_tr: row.try_get("perceptual_hash_tr").ok(),
-                            perceptual_hash_bl: row.try_get("perceptual_hash_bl").ok(),
-                            perceptual_hash_br: row.try_get("perceptual_hash_br").ok(),
-                            perceptual_hash_256: None,
-                            color_histogram: None,
-                            thumbnail,
-                        };
-                        Ok(media_file.with_image(image, mime_type.clone()))
-                    }
-                    MediaType::Video => {
-                        let video = Video {
-                            id: row.get("media_id"),
-                            width: row.get("width"),
-                            height: row.get("height"),
-                            duration_ms: row.get::<i64, _>("duration_ms") as u64,
-                            thumbnail,
-                        };
-                        Ok(media_file.with_video(video, mime_type))
-                    }
-                }
+                Ok(Entry {
+                    rowid: row.get("rid"),
+                    file: Self::filled_file_from_row(row)?,
+                })
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        debug!("Built listing index with {} files", entries.len());
+        Ok(Snapshot::from_sorted(generation, entries))
+    }
 
-        let result = (pagination, filled_files);
-        self.cache.set(cache_key, &result).await;
-        Ok(result)
+    fn filled_file_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<FilledMediaFile> {
+        let media_file = UnfilledMediaFile {
+            id: row.get("id"),
+            hash: row.get("hash"),
+            created_at: row.get("created_at"),
+            filename: row.get("filename"),
+            size: row.get("size"),
+            media_type: row.get("media_type"),
+            last_modified: row.get("last_modified"),
+            is_favorite: row.get("is_favorite"),
+            mime_type: row.get("mime_type"),
+            media: None,
+        };
+
+        let thumbnail = Thumbnail {
+            id: row.get("thumbnail_id"),
+            width: row.get("thumb_width"),
+            height: row.get("thumb_height"),
+            data: Vec::new(),
+        };
+
+        let mime_type = match media_file.mime_type.clone() {
+            Some(mime) => mime,
+            None => return Err(anyhow::anyhow!("Missing mime_type for media file")),
+        };
+        match media_file.media_type {
+            MediaType::Image => {
+                let image = Image {
+                    id: row.get("media_id"),
+                    width: row.get("width"),
+                    height: row.get("height"),
+                    perceptual_hash: row.try_get("perceptual_hash").ok(),
+                    perceptual_hash_center: row.try_get("perceptual_hash_center").ok(),
+                    perceptual_hash_tl: row.try_get("perceptual_hash_tl").ok(),
+                    perceptual_hash_tr: row.try_get("perceptual_hash_tr").ok(),
+                    perceptual_hash_bl: row.try_get("perceptual_hash_bl").ok(),
+                    perceptual_hash_br: row.try_get("perceptual_hash_br").ok(),
+                    perceptual_hash_256: None,
+                    color_histogram: None,
+                    thumbnail,
+                };
+                Ok(media_file.with_image(image, mime_type))
+            }
+            MediaType::Video => {
+                let video = Video {
+                    id: row.get("media_id"),
+                    width: row.get("width"),
+                    height: row.get("height"),
+                    duration_ms: row.get::<i64, _>("duration_ms") as u64,
+                    thumbnail,
+                };
+                Ok(media_file.with_video(video, mime_type))
+            }
+        }
     }
 
     // ===== Clustering Methods =====
@@ -2301,14 +2267,18 @@ pub async fn ensure_dir(db_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Seeded pseudo-random sort key for `id_expr`.
+/// Seeded pseudo-random sort key for `id_expr`, as SQL.
+///
+/// No longer used at runtime: `listing_index::random_key` is its Rust port and the tests
+/// check the two agree, so a seed keeps producing the shuffle it always did.
 ///
 /// An affine round, a quadratic round (so different seeds reshuffle instead of
 /// merely rotating one fixed order) and a final multiply, all mod 2^32. The seed
 /// is reduced below 1e8 so every intermediate stays under 2^63 for ids up to
 /// 2^30; larger seeds would overflow SQLite's int64 and silently turn the math
 /// into floating point.
-fn random_order_expr(id_expr: &str, seed: u64) -> String {
+#[cfg(test)]
+pub(crate) fn random_order_expr(id_expr: &str, seed: u64) -> String {
     let seed = seed % 100_000_000;
     let mixed = format!("(({id_expr} * 2654435761 + {seed} * 40503) % 4294967296)");
     format!(

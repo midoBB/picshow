@@ -1,4 +1,5 @@
 pub mod backup_manager;
+pub(crate) mod listing_index;
 pub mod repository;
 pub mod thumbnail_store;
 
