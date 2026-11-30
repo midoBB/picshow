@@ -1238,7 +1238,15 @@ impl MediaRepository {
                     "RANDOM()".to_string()
                 }
             }
-            _ => format!("mf.created_at {}", query.direction),
+            _ => "mf.created_at".to_string(),
+        };
+        // Only ever interpolate a known keyword, never the raw query string.
+        // Random order has always ignored the requested direction; keep it that way so
+        // a given seed yields the same shuffle.
+        let direction = if query.order == "random" || query.direction.eq_ignore_ascii_case("asc") {
+            "ASC"
+        } else {
+            "DESC"
         };
 
         let only_favs = if query.file_type == FileQueryType::Favorite {
@@ -1252,9 +1260,19 @@ impl MediaRepository {
             _ => "",
         };
 
-        // Single optimized query with JOINs - eliminates N+1 problem
+        // Pick the page of ids first (an index walk, no joins, no blobs), then join
+        // media details for just those rows. Thumbnail bytes are deliberately not
+        // selected: the list DTO never serialises them and clients fetch them from
+        // /thumbnail/:id.
         let query_str = format!(
-            r#"SELECT
+            r#"WITH page AS (
+                SELECT mf.id AS id, {order_by} AS ord
+                FROM media_files mf
+                WHERE 1=1 {only_favs} {mime_cond}
+                ORDER BY {order_by} {direction}
+                LIMIT {limit} OFFSET {offset}
+            )
+            SELECT
                 mf.id, mf.hash, mf.created_at, mf.filename, mf.size, mf.media_type,
                 mf.last_modified, mf.is_favorite, mf.mime_type,
                 COALESCE(i.id, v.id) as media_id,
@@ -1267,17 +1285,16 @@ impl MediaRepository {
                  i.perceptual_hash_bl,
                  i.perceptual_hash_br,
                  COALESCE(v.duration_ms, 0) as duration_ms,
-                 t.id as thumbnail_id, t.width as thumb_width, t.height as thumb_height, t.data as thumb_data
-             FROM media_files mf
+                 t.id as thumbnail_id, t.width as thumb_width, t.height as thumb_height
+             FROM page p
+            JOIN media_files mf ON mf.id = p.id
             LEFT JOIN media_images mi ON mf.id = mi.media_id
             LEFT JOIN images i ON mi.image_id = i.id
             LEFT JOIN media_videos mv ON mf.id = mv.media_id
             LEFT JOIN videos v ON mv.video_id = v.id
-            LEFT JOIN thumbnails t ON (i.thumbnail_id = t.id OR v.thumbnail_id = t.id)
-            WHERE 1=1 {} {}
-            ORDER BY {}
-            LIMIT {} OFFSET {}"#,
-            only_favs, mime_cond, order_by, query.page_size, offset
+            LEFT JOIN thumbnails t ON t.id = COALESCE(i.thumbnail_id, v.thumbnail_id)
+            ORDER BY p.ord {direction}"#,
+            limit = query.page_size,
         );
 
         let rows = sqlx::query(&query_str)
@@ -1304,7 +1321,7 @@ impl MediaRepository {
                     id: row.get("thumbnail_id"),
                     width: row.get("thumb_width"),
                     height: row.get("thumb_height"),
-                    data: row.get("thumb_data"),
+                    data: Vec::new(),
                 };
 
                 let mime_type = match media_file.mime_type.clone() {
