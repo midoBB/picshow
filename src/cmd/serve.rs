@@ -54,6 +54,22 @@ pub async fn handle_serve(config: &AppConfig, cli_port: Option<u16>) -> Result<(
     );
     let processor = Processor::new(config.clone(), repository.clone());
 
+    // Render again any thumbnail whose file is missing (e.g. after restoring a database-only
+    // backup). In the background so startup isn't held up; scans run the same job afterwards.
+    let thumbnail_processor = processor.clone();
+    let thumbnail_shutdown = shutdown_tx.subscribe();
+    let thumbnail_handle = tokio::spawn(async move {
+        let mut shutdown_rx = thumbnail_shutdown;
+        tokio::select! {
+            result = thumbnail_processor.regenerate_missing_thumbnails() => {
+                if let Err(e) = result {
+                    error!("Failed to regenerate missing thumbnails: {:?}", e);
+                }
+            }
+            _ = shutdown_rx.recv() => debug!("Stopping thumbnail regeneration"),
+        }
+    });
+
     let settings_manager = SettingsManager::new(config_manager.clone()).await;
     let auto_refresh_enabled = config.auto_refresh_enabled;
     let auto_refresh_duration = config.auto_refresh_duration; // Duration is in hours
@@ -123,7 +139,8 @@ pub async fn handle_serve(config: &AppConfig, cli_port: Option<u16>) -> Result<(
         processorer_handle,
         api_handle,
         command_handle,
-        backup_handle
+        backup_handle,
+        thumbnail_handle
     );
     repository.cleanup().await?;
     Ok(())

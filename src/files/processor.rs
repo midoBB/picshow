@@ -31,6 +31,9 @@ pub struct Processor {
     handler: Handler,
     pub(crate) repository: Arc<MediaRepository>,
     duplicate_path: Arc<PathBuf>,
+    /// Held while missing thumbnails are being regenerated, so the startup run and a scan's
+    /// run never redo each other's work.
+    thumbnail_job: Arc<Mutex<()>>,
 }
 
 impl Processor {
@@ -42,6 +45,7 @@ impl Processor {
             duplicate_path: Arc::new(
                 PathBuf::from(config.clone().folder_path.as_str()).join("duplicates"),
             ),
+            thumbnail_job: Arc::new(Mutex::new(())),
         }
     }
 
@@ -304,6 +308,10 @@ impl Processor {
     /// folder, at the size already recorded for it. Returns how many were regenerated.
     /// A file whose original is gone or unreadable is logged and skipped.
     pub async fn regenerate_missing_thumbnails(&self) -> Result<usize> {
+        let Ok(_running) = self.thumbnail_job.try_lock() else {
+            debug!("Thumbnail regeneration is already running");
+            return Ok(0);
+        };
         let missing = self.repository.thumbnails_missing_files().await?;
         if missing.is_empty() {
             return Ok(0);
